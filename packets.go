@@ -474,6 +474,10 @@ func (mc *mysqlConn) writeCommandPacket(command byte) error {
 	// Reset Packet Sequence
 	mc.resetSequence()
 
+	if err := mc.gateNewCommand(command); err != nil {
+		return err
+	}
+
 	data, err := mc.buf.takeSmallBuffer(4 + 1)
 	if err != nil {
 		return err
@@ -491,6 +495,10 @@ func (mc *mysqlConn) writeCommandPacket(command byte) error {
 func (mc *mysqlConn) writeCommandPacketStr(command byte, arg string) error {
 	// Reset Packet Sequence
 	mc.resetSequence()
+
+	if err := mc.gateNewCommand(command); err != nil {
+		return err
+	}
 
 	pktLen := 1 + len(arg)
 	data, err := mc.buf.takeBuffer(pktLen + 4)
@@ -513,6 +521,10 @@ func (mc *mysqlConn) writeCommandPacketStr(command byte, arg string) error {
 func (mc *mysqlConn) writeCommandPacketUint32(command byte, arg uint32) error {
 	// Reset Packet Sequence
 	mc.resetSequence()
+
+	if err := mc.gateNewCommand(command); err != nil {
+		return err
+	}
 
 	data, err := mc.buf.takeSmallBuffer(4 + 1 + 4)
 	if err != nil {

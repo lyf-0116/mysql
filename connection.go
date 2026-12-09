@@ -47,6 +47,12 @@ type mysqlConn struct {
 	finished chan<- struct{}
 	canceled atomicError // set non-nil if conn is canceled
 	closed   atomic.Bool // set when conn is closed, before closech is closed
+
+	// Background draining of result sets abandoned by an early Rows.Close.
+	// While draining is true, new commands wait for drainDone before writing.
+	draining  atomic.Bool
+	drainDone chan struct{}
+	drainErr  atomicError
 }
 
 // Helper function to call per-connection logger.
@@ -189,16 +195,11 @@ func (mc *mysqlConn) cleanup() {
 
 	// Makes cleanup idempotent
 	close(mc.closech)
-	conn := mc.rawConn
-	if conn == nil {
-		return
+	if conn := mc.rawConn; conn != nil {
+		if err := conn.Close(); err != nil {
+			mc.log("closing connection:", err)
+		}
 	}
-	if err := conn.Close(); err != nil {
-		mc.log("closing connection:", err)
-	}
-	// This function can be called from multiple goroutines.
-	// So we can not mc.clearResult() here.
-	// Caller should do it if they are in safe goroutine.
 }
 
 func (mc *mysqlConn) error() error {
@@ -786,6 +787,13 @@ func (mc *mysqlConn) CheckNamedValue(nv *driver.NamedValue) (err error) {
 // ResetSession implements driver.SessionResetter.
 // (From Go 1.10)
 func (mc *mysqlConn) ResetSession(ctx context.Context) error {
+	// Finish consuming any result sets abandoned by an early Rows.Close
+	// before the pooled connection is handed out again. This must run first:
+	// the drain goroutine owns the read buffer until it exits.
+	if err := mc.waitForDrain(); err != nil {
+		return driver.ErrBadConn
+	}
+
 	if mc.closed.Load() || mc.buf.busy() {
 		return driver.ErrBadConn
 	}

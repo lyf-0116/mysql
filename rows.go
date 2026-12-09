@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 )
 
 type resultSet struct {
@@ -23,10 +24,12 @@ type resultSet struct {
 }
 
 type mysqlRows struct {
-	mc      *mysqlConn
-	rs      resultSet
-	finish  func()
-	rawCols [][]byte // buffered per-column raw bytes for RowsColumnScanner (Go 1.27+)
+	mc        *mysqlConn
+	rs        resultSet
+	finish    func()
+	rawCols   [][]byte // buffered per-column raw bytes for RowsColumnScanner (Go 1.27+)
+	drainDone chan struct{}
+	audit     mysqlResult // complete per-result-set counts once draining finishes
 }
 
 type binaryRows struct {
@@ -138,32 +141,44 @@ func (rows *mysqlRows) convertTinyInt1ToBool(dest []driver.Value) {
 
 func (rows *mysqlRows) Close() (err error) {
 	rows.rawCols = nil
-	if f := rows.finish; f != nil {
-		f()
-		rows.finish = nil
-	}
-
 	mc := rows.mc
 	if mc == nil {
+		if rows.drainDone != nil {
+			<-rows.drainDone
+		} else if f := rows.finish; f != nil {
+			f()
+			rows.finish = nil
+		}
 		return nil
 	}
 	if err := mc.error(); err != nil {
+		if f := rows.finish; f != nil {
+			f()
+			rows.finish = nil
+		}
 		return err
 	}
 
-	// Remove unread packets from stream
-	if !rows.rs.done {
-		err = mc.skipRows()
-	}
-	if err == nil {
-		handleOk := mc.clearResult()
-		if err = handleOk.discardResults(); err != nil {
-			return err
+	remaining := !rows.rs.done || mc.status&statusMoreResultsExists != 0
+	if !remaining {
+		if f := rows.finish; f != nil {
+			f()
+			rows.finish = nil
 		}
+		rows.audit = mysqlResult{
+			affectedRows: slices.Clone(mc.result.affectedRows),
+			insertIds:    slices.Clone(mc.result.insertIds),
+		}
+		rows.mc = nil
+		return nil
 	}
 
+	// Detach the remaining result sets instead of reading every packet inline.
+	// The background goroutine owns the connection stream until the drain
+	// completes; new statements wait for it before sending a command.
+	rows.startResultDrain()
 	rows.mc = nil
-	return err
+	return nil
 }
 
 func (rows *mysqlRows) HasNextResultSet() (b bool) {
